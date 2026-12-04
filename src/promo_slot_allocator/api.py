@@ -14,11 +14,14 @@ from urllib.parse import parse_qs, urlparse
 
 from promo_slot_allocator import __version__
 from promo_slot_allocator.core.promo_store import (
+    BucketClosedError,
     InvalidCandidateError,
     MarginViolationError,
     PolicyOverlapError,
+    PolicyVersionConflictError,
     PromoAllocatorError,
     ReceiptNotFoundError,
+    RollbackTargetNotFoundError,
     SlotBudgetError,
 )
 from promo_slot_allocator.promo_receipt_store.contracts import ReceiptQueryFilter
@@ -29,6 +32,7 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List registered HTTP API endpoints"},
     {"method": "POST", "path": "/api/allocate", "summary": "Run 7-module promo slot allocation pipeline"},
     {"method": "POST", "path": "/api/policy/publish", "summary": "Publish versioned campaign slot policy"},
+    {"method": "POST", "path": "/api/policy/rollback", "summary": "Rollback to a prior published policy version"},
     {"method": "GET", "path": "/api/policy/current", "summary": "Inspect active policy and history"},
     {"method": "GET", "path": "/api/receipts", "summary": "Query persisted allocation receipts"},
 )
@@ -62,6 +66,28 @@ def dispatch_promo_api(
                 "service": "promo_slot_allocator",
                 "routes": list(API_ROUTES),
             }
+
+        if verb == "POST" and path == "/api/policy/rollback":
+            if not isinstance(body, dict):
+                return int(HTTPStatus.BAD_REQUEST), {
+                    "error": "INVALID_JSON_BODY",
+                    "message": "Expected JSON object body",
+                }
+            venue_id = str(body.get("venue_id", service.config.get("default_venue", "double11_main_hall")))
+            campaign_id = body.get("campaign_id")
+            if not campaign_id:
+                return int(HTTPStatus.BAD_REQUEST), {
+                    "error": "INVALID_JSON_BODY",
+                    "message": "campaign_id is required for rollback",
+                }
+            target_raw = body.get("target_version")
+            result = service.rollback_campaign_policy(
+                venue_id,
+                str(campaign_id),
+                target_version=int(target_raw) if target_raw is not None else None,
+                notes=str(body.get("notes", "")),
+            )
+            return int(HTTPStatus.OK), {"status": "rolled_back", **result}
 
         if verb == "GET" and path == "/api/policy/current":
             venue_id = (query.get("venue_id") or [service.config.get("default_venue", "double11_main_hall")])[0]
@@ -134,6 +160,12 @@ def dispatch_promo_api(
 
     except PolicyOverlapError as exc:
         return int(HTTPStatus.CONFLICT), {"error": exc.code, "message": str(exc)}
+    except PolicyVersionConflictError as exc:
+        return int(HTTPStatus.CONFLICT), {"error": exc.code, "message": str(exc)}
+    except BucketClosedError as exc:
+        return int(HTTPStatus.CONFLICT), {"error": exc.code, "message": str(exc)}
+    except RollbackTargetNotFoundError as exc:
+        return int(HTTPStatus.NOT_FOUND), {"error": exc.code, "message": str(exc)}
     except ReceiptNotFoundError as exc:
         return int(HTTPStatus.NOT_FOUND), {"error": exc.code, "message": str(exc)}
     except (InvalidCandidateError, MarginViolationError, SlotBudgetError, KeyError, ValueError) as exc:

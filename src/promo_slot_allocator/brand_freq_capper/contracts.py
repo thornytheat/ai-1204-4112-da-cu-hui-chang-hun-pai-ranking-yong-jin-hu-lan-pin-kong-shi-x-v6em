@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -137,8 +137,54 @@ class PolicyPublishResult:
 
 
 @dataclass(frozen=True)
+class PolicyRollbackResult:
+    """Outcome of restoring a previously published policy version."""
+
+    event_id: str
+    venue_id: str
+    campaign_id: str
+    from_version: int
+    to_version: int
+    retired_versions: tuple[int, ...]
+    policy: CampaignPolicySpec
+    requested_at: str
+    completed_at: str
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "venue_id": self.venue_id,
+            "campaign_id": self.campaign_id,
+            "from_version": self.from_version,
+            "to_version": self.to_version,
+            "retired_versions": list(self.retired_versions),
+            "policy": self.policy.to_dict(),
+            "requested_at": self.requested_at,
+            "completed_at": self.completed_at,
+            "notes": self.notes,
+        }
+
+
+@dataclass(frozen=True)
+class BrandCapBinding:
+    """Cap fixed for an entity in a bucket when first touched (sticky for the hour)."""
+
+    entity_id: str
+    entity_type: str
+    bound_cap: int
+    bound_version: int
+
+
+@dataclass(frozen=True)
 class BrandCapSnapshot:
-    """Live persisted brand and shop usage counts within a rolling window bucket."""
+    """Live persisted brand and shop usage counts within a rolling window bucket.
+
+    ``brand_counts`` / ``shop_counts`` are the merged, cross-version real exposures of
+    the hour. ``brand_bindings`` / ``shop_bindings`` hold the per-entity cap that was
+    fixed when the entity was first seen in this bucket; absent entities fall back to
+    the evaluating policy's own cap.
+    """
 
     venue_id: str
     campaign_id: str
@@ -146,6 +192,17 @@ class BrandCapSnapshot:
     window_bucket: str
     brand_counts: dict[str, int]
     shop_counts: dict[str, int]
+    brand_bindings: dict[str, BrandCapBinding] = field(default_factory=dict)
+    shop_bindings: dict[str, BrandCapBinding] = field(default_factory=dict)
+    cross_version_merged: bool = True
+
+    def brand_cap_for(self, brand_id: str, policy: "CampaignPolicySpec") -> int:
+        binding = self.brand_bindings.get(brand_id)
+        return binding.bound_cap if binding is not None else policy.brand_window_cap
+
+    def shop_cap_for(self, shop_id: str, policy: "CampaignPolicySpec") -> int:
+        binding = self.shop_bindings.get(shop_id)
+        return binding.bound_cap if binding is not None else policy.shop_window_cap
 
 
 @dataclass(frozen=True)

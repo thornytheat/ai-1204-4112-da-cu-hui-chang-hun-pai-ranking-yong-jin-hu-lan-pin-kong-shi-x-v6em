@@ -138,6 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     alloc_cmd = sub.add_parser("allocate", help="Allocate venue slots from request JSON")
     alloc_cmd.add_argument("--input", required=True, help="Path to allocation request JSON")
 
+    rb_cmd = sub.add_parser("rollback-policy", help="Rollback a campaign to a prior published version")
+    rb_cmd.add_argument("--venue-id", default=None, help="Venue id (defaults to configured venue)")
+    rb_cmd.add_argument("--campaign-id", required=True, help="Campaign id to roll back")
+    rb_cmd.add_argument("--target-version", type=int, default=None, help="Version to restore (default: previous)")
+    rb_cmd.add_argument("--notes", default="", help="Operator note recorded with the rollback event")
+
     rcpt_cmd = sub.add_parser("receipts", help="Query persisted allocation receipts")
     rcpt_cmd.add_argument("--venue-id", default=None, help="Filter by venue_id")
     rcpt_cmd.add_argument("--limit", type=int, default=20, help="Max receipts to return")
@@ -166,6 +172,18 @@ def main(argv: list[str] | None = None) -> int:
                 "policy": result.policy.to_dict(),
                 "superseded_versions": list(result.superseded_versions),
                 "published_at": result.published_at,
+            }
+        elif args.command == "rollback-policy":
+            svc = PromoReceiptService(_default_db_path(args.db))
+            venue_id = args.venue_id or str(svc.config.get("default_venue", "double11_main_hall"))
+            output = {
+                "status": "rolled_back",
+                **svc.rollback_campaign_policy(
+                    venue_id,
+                    args.campaign_id,
+                    target_version=args.target_version,
+                    notes=args.notes,
+                ),
             }
         elif args.command == "allocate":
             svc = PromoReceiptService(_default_db_path(args.db))

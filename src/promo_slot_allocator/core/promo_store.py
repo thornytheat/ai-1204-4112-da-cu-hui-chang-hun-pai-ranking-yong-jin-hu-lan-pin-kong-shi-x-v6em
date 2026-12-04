@@ -52,6 +52,29 @@ class SlotBudgetError(PromoAllocatorError):
     code = "SLOT_BUDGET_ERROR"
 
 
+class BucketClosedError(PromoAllocatorError):
+    """Raised when an allocation back-fills a frequency-cap bucket already closed.
+
+    A bucket closes as soon as any allocation is observed in a later bucket; late
+    back-filled allocation records would corrupt the already-settled hourly cap
+    accounting, so they are rejected instead of being silently merged.
+    """
+
+    code = "BUCKET_CLOSED"
+
+
+class PolicyVersionConflictError(PromoAllocatorError):
+    """Raised when re-publishing a version number with differing policy parameters."""
+
+    code = "POLICY_VERSION_CONFLICT"
+
+
+class RollbackTargetNotFoundError(PromoAllocatorError):
+    """Raised when no prior policy version is eligible for a rollback."""
+
+    code = "ROLLBACK_TARGET_NOT_FOUND"
+
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS promo_policies (
@@ -72,6 +95,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         policy_hash TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'active',
         published_at TEXT NOT NULL,
+        retired_by_rollback INTEGER NOT NULL DEFAULT 0,
         UNIQUE(venue_id, campaign_id, version)
     )
     """,
@@ -93,6 +117,62 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS brand_bucket_usage (
+        venue_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        window_bucket TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        exposure_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (venue_id, campaign_id, window_bucket, entity_type, entity_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS freq_bucket_cap_binding (
+        venue_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        window_bucket TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        bound_cap INTEGER NOT NULL,
+        bound_version INTEGER NOT NULL,
+        bound_at TEXT NOT NULL,
+        PRIMARY KEY (venue_id, campaign_id, window_bucket, entity_type, entity_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS freq_bucket_watermark (
+        venue_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        latest_bucket TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (venue_id, campaign_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS freq_bucket_closures (
+        venue_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        window_bucket TEXT NOT NULL,
+        closed_at TEXT NOT NULL,
+        PRIMARY KEY (venue_id, campaign_id, window_bucket)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS policy_rollback_events (
+        event_id TEXT PRIMARY KEY,
+        venue_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        from_version INTEGER NOT NULL,
+        to_version INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        completed_at TEXT,
+        notes TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS slot_receipts (
         receipt_id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL UNIQUE,
@@ -106,7 +186,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         degraded_reason TEXT,
         payload_digest TEXT NOT NULL,
         metrics_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        window_bucket TEXT NOT NULL DEFAULT '',
+        exposure_json TEXT NOT NULL DEFAULT '{}'
     )
     """,
     """
@@ -137,6 +219,15 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         FOREIGN KEY (receipt_id) REFERENCES slot_receipts(receipt_id) ON DELETE CASCADE
     )
     """,
+)
+
+
+# Columns added after the initial snapshot; CREATE TABLE IF NOT EXISTS will not
+# back-fill them, so ensure_schema applies them idempotently for pre-existing DBs.
+MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("slot_receipts", "window_bucket", "TEXT NOT NULL DEFAULT ''"),
+    ("slot_receipts", "exposure_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("promo_policies", "retired_by_rollback", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -182,6 +273,43 @@ class PromoSQLiteStore:
         with self.transaction() as conn:
             for ddl in SCHEMA_STATEMENTS:
                 conn.execute(ddl)
+            for table, column, ddl_type in MIGRATION_COLUMNS:
+                existing = {
+                    str(row["name"])
+                    for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+            self._backfill_merged_bucket_usage(conn)
+
+    @staticmethod
+    def _backfill_merged_bucket_usage(conn: sqlite3.Connection) -> None:
+        """One-time migration: seed the merged bucket ledger from legacy per-version rows.
+
+        Databases written before cross-version accounting only populated
+        ``brand_slot_usage`` (per ``policy_version``). Without this seed the first
+        allocation after upgrade would see zero prior exposures for the hour and could
+        over-allocate. The guard skips entirely once the merged ledger has any rows, so
+        it never double-counts across restarts.
+        """
+        seeded = conn.execute("SELECT 1 FROM brand_bucket_usage LIMIT 1").fetchone()
+        if seeded is not None:
+            return
+        has_legacy = conn.execute("SELECT 1 FROM brand_slot_usage LIMIT 1").fetchone()
+        if has_legacy is None:
+            return
+        conn.execute(
+            """
+            INSERT INTO brand_bucket_usage (
+                venue_id, campaign_id, window_bucket, entity_type, entity_id,
+                exposure_count, updated_at
+            )
+            SELECT venue_id, campaign_id, window_bucket, entity_type, entity_id,
+                   SUM(exposure_count), MAX(updated_at)
+            FROM brand_slot_usage
+            GROUP BY venue_id, campaign_id, window_bucket, entity_type, entity_id
+            """
+        )
 
     def journal_mode(self) -> str:
         with self.read_session() as conn:

@@ -59,6 +59,7 @@ docker compose up --build
 | `GET` | `/routes` | 查看已注册的全部 HTTP 路由 |
 | `POST` | `/api/allocate` | 执行 7 模块混排精排、护栏、频控与回执落库 |
 | `POST` | `/api/policy/publish` | 发布新版本大促策略（校验时间窗重叠并刷新下游缓存） |
+| `POST` | `/api/policy/rollback` | 回滚会场活动至上一（或指定）已发布版本，不放大本小时额度 |
 | `GET` | `/api/policy/current` | 查询当前生效策略及历史版本 |
 | `GET` | `/api/receipts` | 按会场、活动、策略版本或 `receipt_id` 查询回执 |
 

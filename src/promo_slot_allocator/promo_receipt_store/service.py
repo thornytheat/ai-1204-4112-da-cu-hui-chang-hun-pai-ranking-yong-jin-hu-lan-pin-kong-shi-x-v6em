@@ -29,6 +29,16 @@ from promo_slot_allocator.slot_constraint_solver.contracts import SlotAllocation
 from promo_slot_allocator.slot_constraint_solver.service import SlotConstraintSolverService
 
 
+def merged_exposure_map(snapshot: Any) -> dict[str, int]:
+    """Flatten a merged brand/shop cap snapshot into a single audit exposure map."""
+    merged: dict[str, int] = {}
+    for brand_id, count in snapshot.brand_counts.items():
+        merged[f"brand:{brand_id}"] = int(count)
+    for shop_id, count in snapshot.shop_counts.items():
+        merged[f"shop:{shop_id}"] = int(count)
+    return merged
+
+
 class PromoReceiptService:
     """Orchestrates M1..M7 and persists receipts, policy versions, and brand cap usage."""
 
@@ -78,6 +88,25 @@ class PromoReceiptService:
             supersede_same_campaign=supersede_same_campaign,
         )
 
+    def rollback_campaign_policy(
+        self,
+        venue_id: str,
+        campaign_id: str,
+        *,
+        target_version: int | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Rollback to a prior published policy version and re-sync downstream caches."""
+        result = self.capper_service.rollback_policy(
+            venue_id,
+            campaign_id,
+            target_version=target_version,
+            notes=notes,
+        )
+        # Force the urgency cache epoch to observe the restored hash on the next run.
+        self.urgency_service.cache_stats(venue_id)
+        return result.to_dict()
+
     def allocate_venue_slots(self, payload: dict[str, Any]) -> VenueRunBundle:
         """Execute M1->M2->M3->M4->M5->M6->M4(reserve)->M7(receipt) pipeline."""
         request_id = str(payload["request_id"])
@@ -87,7 +116,7 @@ class PromoReceiptService:
         campaign_stage = str(payload.get("campaign_stage", "peak"))
         ratios = dict(payload.get("channel_ratios") or self.config.get("default_channel_ratios") or {})
 
-        # Idempotent replay check before mutating brand exposure counters
+        # Idempotent replay check before touching bucket state or exposure counters
         existing = self.ledger.find_by_request_id(request_id)
         if existing is not None:
             active_policy = self.capper_service.get_active_policy(venue_id, now_iso)
@@ -116,7 +145,21 @@ class PromoReceiptService:
 
         # M4: Resolve active policy version & live brand/shop counters from SQLite WAL
         active_policy = self.capper_service.get_active_policy(venue_id, now_iso)
+
+        # Reject records that back-fill an already closed (settled) hour bucket. The
+        # active policy's campaign_id defines the bucket family for this venue.
+        bucket = self.capper_service.ensure_open_bucket(
+            active_policy.campaign_id, venue_id, now_iso
+        )
+        # Serving a later bucket settles every earlier bucket for this campaign family.
+        self.capper_service.close_prior_buckets(
+            active_policy.campaign_id, venue_id, now_iso
+        )
+
         cap_snapshot = self.capper_service.get_cap_snapshot(active_policy, now_iso)
+        # Freeze each entity's first-seen cap for this bucket so a mid-hour version
+        # change cannot retroactively rescale an entity already serving in the hour.
+        cap_snapshot = self.capper_service.bind_caps_for_snapshot(active_policy, cap_snapshot)
 
         # M3: Exact Decimal margin & commission floor guardrails
         guard_report = self.margin_service.evaluate_batch(
@@ -157,7 +200,12 @@ class PromoReceiptService:
         )
 
         # M7: Persist immutable allocation receipt to SQLite WAL
-        receipt = self.ledger.write_receipt(plan, guard_report.blocked_listings)
+        receipt = self.ledger.write_receipt(
+            plan,
+            guard_report.blocked_listings,
+            window_bucket=bucket,
+            exposure_after=merged_exposure_map(updated_snapshot),
+        )
 
         return VenueRunBundle(
             receipt=receipt,

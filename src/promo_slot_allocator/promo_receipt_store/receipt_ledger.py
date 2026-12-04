@@ -150,6 +150,11 @@ class SQLiteReceiptLedger:
             guard_blocks=blocks,
             created_at=str(row["created_at"]),
             idempotent_replay=idempotent_replay,
+            window_bucket=str(row["window_bucket"] or ""),
+            exposure_after={
+                str(k): int(v)
+                for k, v in (json.loads(str(row["exposure_json"] or "{}")) or {}).items()
+            },
         )
 
     def find_by_request_id(self, request_id: str) -> AllocationReceipt | None:
@@ -178,6 +183,8 @@ class SQLiteReceiptLedger:
         blocked: tuple[GuardVerdict, ...],
         *,
         created_at: str | None = None,
+        window_bucket: str = "",
+        exposure_after: dict[str, int] | None = None,
     ) -> AllocationReceipt:
         """Atomically persist receipt header, allocated slot rows, and margin-guard blocks."""
         existing = self.find_by_request_id(plan.request_id)
@@ -189,6 +196,7 @@ class SQLiteReceiptLedger:
         receipt_id = f"rcpt_{digest[:16]}"
         ts_now = created_at or datetime.now(timezone.utc).isoformat()
         metrics_dict = plan.metrics.to_dict()
+        exposure_dict = {str(k): int(v) for k, v in (exposure_after or {}).items()}
 
         with self.store.transaction() as conn:
             conn.execute(
@@ -196,8 +204,9 @@ class SQLiteReceiptLedger:
                 INSERT INTO slot_receipts (
                     receipt_id, request_id, venue_id, campaign_id,
                     policy_version, policy_hash, total_slots, allocated_slots,
-                    blocked_count, degraded_reason, payload_digest, metrics_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    blocked_count, degraded_reason, payload_digest, metrics_json, created_at,
+                    window_bucket, exposure_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     receipt_id,
@@ -213,6 +222,8 @@ class SQLiteReceiptLedger:
                     digest,
                     json.dumps(metrics_dict, sort_keys=True),
                     ts_now,
+                    window_bucket,
+                    json.dumps(exposure_dict, sort_keys=True),
                 ),
             )
             for slot in plan.slots:
@@ -270,6 +281,8 @@ class SQLiteReceiptLedger:
             guard_blocks=tuple(guard_blocks),
             created_at=ts_now,
             idempotent_replay=False,
+            window_bucket=window_bucket,
+            exposure_after=exposure_dict,
         )
 
     def query_receipts(self, query: ReceiptQueryFilter) -> tuple[AllocationReceipt, ...]:

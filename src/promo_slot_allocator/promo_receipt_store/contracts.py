@@ -50,6 +50,8 @@ class AllocationReceipt:
     guard_blocks: tuple[GuardBlockRecord, ...]
     created_at: str
     idempotent_replay: bool = False
+    window_bucket: str = ""
+    exposure_after: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +71,8 @@ class AllocationReceipt:
             "guard_blocks": [blk.to_dict() for blk in self.guard_blocks],
             "created_at": self.created_at,
             "idempotent_replay": self.idempotent_replay,
+            "window_bucket": self.window_bucket,
+            "exposure_after": dict(self.exposure_after),
         }
 
 

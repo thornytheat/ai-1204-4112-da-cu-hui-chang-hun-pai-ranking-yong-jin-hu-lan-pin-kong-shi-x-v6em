@@ -7,12 +7,17 @@ from promo_slot_allocator.brand_freq_capper.contracts import (
     CampaignPolicySpec,
     CapCheckDecision,
     PolicyPublishResult,
+    PolicyRollbackResult,
 )
 from promo_slot_allocator.brand_freq_capper.policy_cap_registry import (
     SQLitePolicyCapRegistry,
     compute_window_bucket,
 )
-from promo_slot_allocator.core.promo_store import PromoAllocatorError, PromoSQLiteStore
+from promo_slot_allocator.core.promo_store import (
+    BucketClosedError,
+    PromoAllocatorError,
+    PromoSQLiteStore,
+)
 
 
 class BrandFreqCapperService:
@@ -33,6 +38,22 @@ class BrandFreqCapperService:
         return self._registry.publish_policy(
             spec,
             supersede_same_campaign=supersede_same_campaign,
+        )
+
+    def rollback_policy(
+        self,
+        venue_id: str,
+        campaign_id: str,
+        *,
+        target_version: int | None = None,
+        notes: str = "",
+    ) -> PolicyRollbackResult:
+        """Restore a prior published version without touching this hour's quota state."""
+        return self._registry.rollback_policy(
+            venue_id,
+            campaign_id,
+            target_version=target_version,
+            notes=notes,
         )
 
     def ensure_default_policy(self, spec: CampaignPolicySpec) -> CampaignPolicySpec:
@@ -56,18 +77,63 @@ class BrandFreqCapperService:
         """Return all historical and active policies for a venue."""
         return tuple(self._registry.list_policies(venue_id))
 
+    def current_bucket(self, now_iso: str) -> str:
+        return compute_window_bucket(now_iso, self.bucket_hours)
+
+    def ensure_open_bucket(self, campaign_id: str, venue_id: str, now_iso: str) -> str:
+        """Resolve the current bucket and reject allocation into an already closed bucket."""
+        bucket = self.current_bucket(now_iso)
+        if self._registry.is_bucket_closed(venue_id, campaign_id, bucket):
+            raise BucketClosedError(
+                f"Bucket {bucket} for {venue_id}/{campaign_id} is closed; "
+                "late allocation record rejected."
+            )
+        return bucket
+
+    def close_prior_buckets(self, campaign_id: str, venue_id: str, now_iso: str) -> list[str]:
+        """Settle all earlier buckets once a later bucket is served."""
+        bucket = self.current_bucket(now_iso)
+        return self._registry.close_prior_buckets(venue_id, campaign_id, bucket)
+
     def get_cap_snapshot(
         self,
         policy: CampaignPolicySpec,
         now_iso: str,
     ) -> BrandCapSnapshot:
-        """Fetch current persisted brand/shop exposure counters for the current bucket."""
-        bucket = compute_window_bucket(now_iso, self.bucket_hours)
+        """Fetch merged cross-version brand/shop counters and bound caps for the bucket."""
+        bucket = self.current_bucket(now_iso)
         return self._registry.load_cap_snapshot(
             policy.venue_id,
             policy.campaign_id,
             policy.version,
             bucket,
+        )
+
+    def bind_caps_for_snapshot(
+        self,
+        policy: CampaignPolicySpec,
+        snapshot: BrandCapSnapshot,
+    ) -> BrandCapSnapshot:
+        """Fix first-seen caps for every entity present in the merged snapshot."""
+        caps: dict[tuple[str, str], int] = {}
+        for brand_id in snapshot.brand_counts:
+            caps[("brand", brand_id)] = policy.brand_window_cap
+        for shop_id in snapshot.shop_counts:
+            caps[("shop", shop_id)] = policy.shop_window_cap
+        if not caps:
+            return snapshot
+        self._registry.bind_entity_caps(
+            policy.venue_id,
+            policy.campaign_id,
+            policy.version,
+            snapshot.window_bucket,
+            caps,
+        )
+        return self._registry.load_cap_snapshot(
+            policy.venue_id,
+            policy.campaign_id,
+            policy.version,
+            snapshot.window_bucket,
         )
 
     def evaluate_brand_quota(
@@ -80,32 +146,40 @@ class BrandFreqCapperService:
         pending_brand_counts: dict[str, int] | None = None,
         pending_shop_counts: dict[str, int] | None = None,
     ) -> CapCheckDecision:
-        """Check whether placing an item violates persisted + in-flight brand/shop caps."""
+        """Check whether placing an item violates merged + in-flight brand/shop caps.
+
+        Caps use the bucket binding fixed when the entity was first seen (falling back
+        to the active policy's caps for brand-new entities), so a mid-hour version
+        change cannot retroactively cut off a brand already serving under the older
+        cap, and a looser version cannot retroactively raise an already-bound cap.
+        """
         pending_b = (pending_brand_counts or {}).get(brand_id, 0)
         pending_s = (pending_shop_counts or {}).get(shop_id, 0)
         used_b = snapshot.brand_counts.get(brand_id, 0) + pending_b
         used_s = snapshot.shop_counts.get(shop_id, 0) + pending_s
+        brand_cap = snapshot.brand_cap_for(brand_id, policy)
+        shop_cap = snapshot.shop_cap_for(shop_id, policy)
 
-        if used_b >= policy.brand_window_cap:
+        if used_b >= brand_cap:
             return CapCheckDecision(
                 allowed=False,
                 brand_id=brand_id,
                 shop_id=shop_id,
                 brand_used=used_b,
-                brand_cap=policy.brand_window_cap,
+                brand_cap=brand_cap,
                 shop_used=used_s,
-                shop_cap=policy.shop_window_cap,
+                shop_cap=shop_cap,
                 reason="brand_cap_exhausted",
             )
-        if used_s >= policy.shop_window_cap:
+        if used_s >= shop_cap:
             return CapCheckDecision(
                 allowed=False,
                 brand_id=brand_id,
                 shop_id=shop_id,
                 brand_used=used_b,
-                brand_cap=policy.brand_window_cap,
+                brand_cap=brand_cap,
                 shop_used=used_s,
-                shop_cap=policy.shop_window_cap,
+                shop_cap=shop_cap,
                 reason="shop_cap_exhausted",
             )
         return CapCheckDecision(
@@ -113,9 +187,9 @@ class BrandFreqCapperService:
             brand_id=brand_id,
             shop_id=shop_id,
             brand_used=used_b,
-            brand_cap=policy.brand_window_cap,
+            brand_cap=brand_cap,
             shop_used=used_s,
-            shop_cap=policy.shop_window_cap,
+            shop_cap=shop_cap,
             reason="within_cap",
         )
 
@@ -126,8 +200,20 @@ class BrandFreqCapperService:
         brand_increments: dict[str, int],
         shop_increments: dict[str, int],
     ) -> BrandCapSnapshot:
-        """Persist slot exposure increments into SQLite WAL for subsequent requests."""
-        bucket = compute_window_bucket(now_iso, self.bucket_hours)
+        """Persist slot exposure increments into SQLite WAL for subsequent requests.
+
+        Also fixes the first-seen cap for every entity touched this call, including
+        brands/shops introduced for the first time in this bucket. Rejected when the
+        target bucket is already closed (late back-fill).
+        """
+        bucket = self.current_bucket(now_iso)
+        bind_caps: dict[tuple[str, str], int] = {}
+        for brand_id in brand_increments:
+            if brand_id:
+                bind_caps[("brand", brand_id)] = policy.brand_window_cap
+        for shop_id in shop_increments:
+            if shop_id:
+                bind_caps[("shop", shop_id)] = policy.shop_window_cap
         return self._registry.increment_exposures(
             policy.venue_id,
             policy.campaign_id,
@@ -135,4 +221,5 @@ class BrandFreqCapperService:
             bucket,
             brand_increments,
             shop_increments,
+            bind_caps=bind_caps,
         )
